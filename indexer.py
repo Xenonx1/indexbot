@@ -12,7 +12,7 @@ API_HASH = os.environ["API_HASH"]
 STRING_SESSION = os.environ["STRING_SESSION"]
 TARGET_STRING = os.environ["TARGET_STRING"]
 
-MESSAGE_LIMIT = int(os.environ.get("MESSAGE_LIMIT", 500))
+MESSAGE_LIMIT = int(os.environ.get("MESSAGE_LIMIT", 100000000))
 
 def parse_targets(target_str):
     targets = []
