@@ -265,8 +265,8 @@ async def search(q, limit, offset):
     
     if search_str:
         args.append(search_str)
-        # Match anywhere in the title
-        where.append(f"v.title ILIKE '%' || ${len(args)} || '%'")
+        # Search BOTH the raw title and the hidden normalized search text to improve forgiveness
+        where.append(f"(v.title ILIKE '%' || ${len(args)} || '%' OR v.search_text ILIKE '%' || ${len(args)} || '%')")
         # Use trigram distance operator <-> to sort the most relevant fuzz matches to the top
         order = f"v.title <-> ${len(args)}, " + order
         
