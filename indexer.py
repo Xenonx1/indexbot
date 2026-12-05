@@ -1,6 +1,8 @@
 """Turns Telegram messages into database rows, and scans whole chats (resumable)."""
+import asyncio
 import logging
 
+from telethon.errors import FloodWaitError
 from telethon.tl.types import (
     DocumentAttributeAnimated,
     DocumentAttributeFilename,
@@ -10,7 +12,7 @@ from telethon.tl.types import (
 )
 
 import db
-from utils import make_fp, make_meta, make_search_text
+from utils import make_fp, make_meta, make_hashtags, make_search_text
 
 log = logging.getLogger("indexer")
 
@@ -37,14 +39,19 @@ def video_info(msg, chat_id):
         return None
     if not mime.startswith("video/"):
         mime = "video/mp4"
-    title, tags = make_meta(msg.message or "", file_name)
+    caption = msg.message or ""
+    title, _ = make_meta(caption, file_name)
+    tags = make_hashtags(caption, file_name, title)
     size = int(doc.size)
     return {
         "chat_id": chat_id,
         "msg_id": msg.id,
         "title": title,
         "hashtags": tags,
-        "search_text": make_search_text(title, file_name, tags),
+        "search_text": make_search_text(title, file_name, tags, caption),
+        # Internal fields used by the rehashtag job; db.add_videos ignores these.
+        "file_name": file_name or "",
+        "caption": caption,
         "mime": mime,
         "size": size,
         "duration": duration,
@@ -107,3 +114,63 @@ async def backfill(user, chat_id, progress=None, update=False):
         total_scanned += s
         total_added += a
     return total_scanned, total_added
+
+
+async def rehashtag_existing(user, chat_id, progress=None):
+    """Refresh hashtags and searchable metadata for videos already in the database.
+
+    This does not rescan the complete chat history and does not change display titles
+    or duplicate fingerprints. Deleted/unavailable Telegram messages are left intact.
+    """
+    from utils import make_hashtags, make_search_text
+
+    peer = await user.get_input_entity(chat_id)
+    after_id = 0
+    scanned = updated = missing = skipped = 0
+
+    while True:
+        rows = await db.rehashtag_batch(chat_id, after_id=after_id, limit=BATCH)
+        if not rows:
+            break
+        after_id = rows[-1]["id"]
+        msg_ids = [row["msg_id"] for row in rows]
+        while True:
+            try:
+                messages = await user.get_messages(peer, ids=msg_ids)
+                break
+            except FloodWaitError as exc:
+                wait_seconds = int(exc.seconds) + 1
+                log.warning("Telegram flood wait during rehashtag for chat %s: sleeping %s seconds",
+                            chat_id, wait_seconds)
+                await asyncio.sleep(wait_seconds)
+        if not isinstance(messages, (list, tuple)):
+            messages = [messages]
+        by_id = {msg.id: msg for msg in messages if msg is not None}
+
+        updates = []
+        for row in rows:
+            scanned += 1
+            msg = by_id.get(row["msg_id"])
+            if msg is None:
+                missing += 1
+                continue
+            info = video_info(msg, chat_id)
+            if not info:
+                skipped += 1
+                continue
+
+            # Keep the existing title/fingerprint stable while refreshing every
+            # caption line, filename token and derived hashtag.
+            tags = make_hashtags(info["caption"], info["file_name"], info["title"])
+            updates.append({
+                "id": row["id"],
+                "hashtags": tags,
+                "search_text": make_search_text(
+                    row["title"], info["file_name"], tags, info["caption"]),
+            })
+
+        updated += await db.update_rehashtags(updates)
+        if progress:
+            await progress(scanned, updated, missing, skipped)
+
+    return {"scanned": scanned, "updated": updated, "missing": missing, "skipped": skipped}

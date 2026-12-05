@@ -26,7 +26,8 @@ HELP_ADMIN = (
     "/remove <id> - stop searching a chat and delete its videos from the index\n"
     "/index [id] - load OLD videos; continues where it stopped (needs SESSION_STRING)\n"
     "/reindex [id] - rescan from the start and refresh titles/hashtags\n"
-    "/stop - stop running index jobs\n"
+    "/rehashtag [id] - rebuild hashtags/search text for one chat or all chats\n"
+    "/stop - stop running jobs\n"
     "/check - test whether the bot can read each chat\n"
     "/dedupe - delete duplicate videos (same title and size, even across chats)\n"
     "/dialogs - list chats of the SESSION_STRING account\n"
@@ -281,6 +282,93 @@ def register(bot, user, state, username):
         if is_admin(event):
             await start_job(event, update=True)
 
+    @bot.on(events.NewMessage(pattern=r"^/(?:rehashtag|rehash)(@\w+)?(?:\s+(-?\d+))?$", func=lambda e: e.is_private))
+    async def rehashtag_cmd(event):
+        if not is_admin(event):
+            return
+        if not user:
+            await event.respond(NEEDS_SESSION)
+            return
+
+        arg = event.pattern_match.group(2)
+        chats = await db.list_chats()
+        by_id = {row["chat_id"]: row for row in chats}
+        if arg:
+            chat_id = int(arg)
+            if chat_id not in by_id:
+                await event.respond("That chat is not in the index. Check /chats for its ID.")
+                return
+            targets = [by_id[chat_id]]
+        else:
+            targets = chats
+
+        if not targets:
+            await event.respond("No chats yet. Use /add first.")
+            return
+        target_ids = [row["chat_id"] for row in targets]
+        if any(chat_id in state["jobs"] for chat_id in target_ids):
+            await event.respond("A job is already running for at least one selected chat. Use /stop first.")
+            return
+
+        status = await event.respond(
+            f"Rebuilding hashtags and searchable text for {len(targets)} chat(s). "
+            "Existing video titles and duplicate records will be preserved.")
+
+        async def run_rehashtag():
+            totals = {"scanned": 0, "updated": 0, "missing": 0, "skipped": 0}
+            failures = []
+            current_name = ""
+            try:
+                for chat in targets:
+                    chat_id = chat["chat_id"]
+                    current_name = chat["title"] or str(chat_id)
+                    last_edit = 0.0
+
+                    async def progress(scanned, updated, missing, skipped, name=current_name):
+                        nonlocal last_edit
+                        now = time.time()
+                        if now - last_edit >= 5:
+                            last_edit = now
+                            await status.edit(
+                                f"Rehashtagging {name}: checked {scanned}, updated {updated}, "
+                                f"unavailable {missing}, skipped {skipped}...")
+
+                    try:
+                        result = await indexer.rehashtag_existing(user, chat_id, progress)
+                        for key in totals:
+                            totals[key] += result[key]
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        log.exception("Rehashtag failed for chat %s", chat_id)
+                        failures.append(f"{current_name} ({chat_id}): {type(exc).__name__}")
+
+                summary = (
+                    "Rehashtagging complete.\n"
+                    f"Chats: {len(targets)}\n"
+                    f"Videos checked: {totals['scanned']}\n"
+                    f"Records updated: {totals['updated']}\n"
+                    f"Messages unavailable: {totals['missing']}\n"
+                    f"Skipped non-video messages: {totals['skipped']}"
+                )
+                if failures:
+                    summary += "\n\nChats with errors:\n" + "\n".join(failures)
+                await status.edit(summary)
+            except asyncio.CancelledError:
+                await status.edit(
+                    "Rehashtagging stopped. "
+                    f"Checked {totals['scanned']} videos and updated {totals['updated']} records so far.")
+                raise
+            finally:
+                task = asyncio.current_task()
+                for chat_id in target_ids:
+                    if state["jobs"].get(chat_id) is task:
+                        state["jobs"].pop(chat_id, None)
+
+        task = asyncio.create_task(run_rehashtag())
+        for chat_id in target_ids:
+            state["jobs"][chat_id] = task
+
     @bot.on(events.NewMessage(pattern=r"^/stop(@\w+)?$", func=lambda e: e.is_private))
     async def stop_cmd(event):
         if not is_admin(event):
@@ -291,7 +379,7 @@ def register(bot, user, state, username):
         for t in tasks:
             t.cancel()
         state["jobs"].clear()
-        await event.respond(f"Stopped {len(tasks)} job(s).")
+        await event.respond(f"Stopped {len(tasks)} running job(s).")
 
     async def resume_jobs():
         """After a restart: continue index jobs that were interrupted."""

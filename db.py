@@ -2,7 +2,6 @@
 import asyncio
 import json
 import logging
-import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import asyncpg
@@ -45,6 +44,7 @@ CREATE INDEX IF NOT EXISTS tvs_videos_posted_idx ON tvs_videos (posted_at DESC);
 CREATE INDEX IF NOT EXISTS tvs_videos_tsv_idx    ON tvs_videos USING GIN (tsv);
 CREATE INDEX IF NOT EXISTS tvs_videos_tags_idx   ON tvs_videos USING GIN (hashtags);
 CREATE INDEX IF NOT EXISTS idx_tvs_videos_title_trgm ON tvs_videos USING GIN (title gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_tvs_videos_search_trgm ON tvs_videos USING GIN (search_text gin_trgm_ops);
 
 CREATE TABLE IF NOT EXISTS tvs_users (
     user_id BIGINT PRIMARY KEY,
@@ -186,34 +186,6 @@ async def indexing_chats():
     return [r["chat_id"] for r in await _run("fetch", "SELECT chat_id FROM tvs_chats WHERE indexing ORDER BY added_at")]
 
 
-# ---------------- auto-tagging algorithm ----------------
-def _auto_extract_tags(title):
-    """
-    Pure algorithmic regex tagging. Scans file titles for standard media identifiers
-    like resolution, codecs, release groups, and years without needing an AI API.
-    """
-    tags = set()
-    t = title.lower()
-    
-    # Extract resolution (e.g. 1080p, 4k)
-    res = re.search(r'\b(480p|720p|1080p|1440p|2160p|4k|8k)\b', t)
-    if res: tags.add(f"#{res.group(1)}")
-        
-    # Extract quality/source (e.g. webrip, bluray)
-    qual = re.search(r'\b(bluray|web-dl|webrip|brrip|hdtv|cam|dvdrip)\b', t)
-    if qual: tags.add(f"#{qual.group(1).replace('-', '')}")
-        
-    # Extract encoding/codecs
-    codec = re.search(r'\b(x264|x265|hevc|av1|aac)\b', t)
-    if codec: tags.add(f"#{codec.group(1)}")
-        
-    # Extract release year (1900-2099)
-    year = re.search(r'\b((?:19|20)\d{2})\b', t)
-    if year: tags.add(f"#{year.group(1)}")
-        
-    return tags
-
-
 # ---------------- videos ----------------
 _INSERT_MANY = """
 INSERT INTO tvs_videos (chat_id, msg_id, title, hashtags, search_text, mime, size, duration, posted_at, fp)
@@ -236,14 +208,13 @@ RETURNING (xmax = 0) AS inserted
 
 
 async def add_videos(rows, update=False):
-    """Save many videos at once. Automatically injects algorithm-extracted hashtags."""
+    """Save video metadata; hashtag normalization is shared by the indexer."""
     if not rows:
         return 0
     if not update:
         payload = json.dumps([{
             "chat_id": v["chat_id"], "msg_id": v["msg_id"], "title": v["title"],
-            # Smart injection: combine existing hashtags with auto-extracted tags
-            "tags": " ".join(set(v["hashtags"]).union(_auto_extract_tags(v["title"]))),
+            "tags": " ".join(dict.fromkeys(v["hashtags"])),
             "search_text": v["search_text"], "mime": v["mime"],
             "size": v["size"], "duration": v["duration"], "posted_at": v["posted_at"].isoformat(),
             "fp": v["fp"],
@@ -251,16 +222,49 @@ async def add_videos(rows, update=False):
         return len(await _run("fetch", _INSERT_MANY, payload))
     new = 0
     for v in rows:
-        combined_tags = list(set(v["hashtags"]).union(_auto_extract_tags(v["title"])))
+        clean_tags = list(dict.fromkeys(v["hashtags"]))
         try:
-            r = await _run("fetchrow", _UPSERT_ONE, v["chat_id"], v["msg_id"], v["title"], combined_tags,
+            r = await _run("fetchrow", _UPSERT_ONE, v["chat_id"], v["msg_id"], v["title"], clean_tags,
                            v["search_text"], v["mime"], v["size"], v["duration"], v["posted_at"], v["fp"])
         except asyncpg.exceptions.UniqueViolationError:
-            await _run("execute", "DELETE FROM tvs_videos WHERE chat_id=$1 AND msg_id=$2", v["chat_id"], v["msg_id"])
+            # Another row already owns this fingerprint. Keep the existing indexed row.
+            log.warning("Skipped fingerprint collision while updating %s/%s", v["chat_id"], v["msg_id"])
             continue
         if r and r["inserted"]:
             new += 1
     return new
+
+
+async def rehashtag_batch(chat_id, after_id=0, limit=100):
+    """Return a keyset-paginated batch of indexed messages for a chat."""
+    return await _run(
+        "fetch",
+        "SELECT id, chat_id, msg_id, title FROM tvs_videos "
+        "WHERE chat_id=$1 AND id>$2 ORDER BY id LIMIT $3",
+        chat_id, after_id, limit)
+
+
+async def update_rehashtags(rows):
+    """Refresh hashtags and searchable text without changing visible titles/fingerprints."""
+    if not rows:
+        return 0
+    payload = json.dumps([{
+        "id": int(v["id"]),
+        "tags": " ".join(dict.fromkeys(v["hashtags"])),
+        "search_text": v["search_text"],
+    } for v in rows])
+    result = await _run(
+        "execute",
+        "UPDATE tvs_videos AS v SET "
+        "hashtags=COALESCE(string_to_array(NULLIF(x.tags, ''), ' '), '{}'::text[]), "
+        "search_text=x.search_text "
+        "FROM jsonb_to_recordset($1::jsonb) AS x(id bigint, tags text, search_text text) "
+        "WHERE v.id=x.id",
+        payload)
+    try:
+        return int(result.rsplit(" ", 1)[-1])
+    except (AttributeError, ValueError):
+        return len(rows)
 
 
 async def delete_by_ids(video_ids):
@@ -282,10 +286,11 @@ async def _query(tags, terms, limit, offset, use_trigram=False):
     args, where, order = [], [], "v.posted_at DESC, v.id DESC"
     if terms:
         if use_trigram:
-            # Fallback path: Uses ILIKE powered by pg_trgm to find partial matches across punctuation
+            # Fallback path: partial matches across title, filename, caption and tags.
+            # The search_text trigram index keeps this path practical on larger indexes.
             for tok, _ in terms:
                 args.append(tok)
-                where.append(f"v.title ILIKE '%' || ${len(args)} || '%'")
+                where.append(f"v.search_text ILIKE '%' || ${len(args)} || '%'")
         else:
             # Fast path: Full-text TSV search for exact whole words
             args.append(" & ".join(f"{t}:*" if p else t for t, p in terms))
@@ -306,20 +311,19 @@ async def _query(tags, terms, limit, offset, use_trigram=False):
 
 async def search(q, limit, offset):
     """
-    Two-stage search: 
-    1. Tries exact full-text matching for speed and precision.
-    2. Falls back to a pg_trgm partial match if no exact words are found (handles punctuation files).
+    Two-stage search: exact full-text matching first, then partial matching over
+    the full searchable text (caption, filename, title and hashtags).
     """
     tags, terms = parse_query(q)
     try:
-        # Try exact word matches first
+        # Try exact whole-word and explicit-prefix matches first
         rows = await _query(tags, terms, limit, offset, use_trigram=False)
     except asyncpg.PostgresError as exc:
         log.warning("Full-text search failed (%s), using fallback", exc)
         rows = []
         
-    # If exact match fails, use the newly indexed trigram fallback for partial strings
-    if not rows and terms and offset == 0:
+    # If exact matching fails, use the trigram-indexed partial fallback.
+    if not rows and terms:
         rows = await _query(tags, terms, limit, offset, use_trigram=True)
         
     return rows[:limit], len(rows) > limit
