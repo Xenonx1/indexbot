@@ -27,6 +27,7 @@ HELP_ADMIN = (
     "/index [id] - load OLD videos; continues where it stopped (needs SESSION_STRING)\n"
     "/reindex [id] - rescan from the start and refresh titles/hashtags\n"
     "/stop - stop running index jobs\n"
+    "/check - test whether the bot can read each chat\n"
     "/dedupe - delete duplicate videos (same title and size, even across chats)\n"
     "/dialogs - list chats of the SESSION_STRING account\n"
     "/stats - totals\n"
@@ -150,6 +151,44 @@ def register(bot, user, state, username):
             return
         s = await db.stats()
         await event.respond(f"{s['videos']} videos in {s['chats']} chats, {fmt_size(s['bytes'])} total.")
+
+    @bot.on(events.NewMessage(pattern=r"^/check(@\w+)?$", func=lambda e: e.is_private))
+    async def check_cmd(event):
+        """For every added chat: can the bot open it, is it a member/admin, can it load videos?"""
+        if not is_admin(event):
+            return
+        rows = await db.list_chats()
+        if not rows:
+            await event.respond("No chats yet. Use /add first.")
+            return
+        await event.respond(f"Checking {len(rows)} chat(s) as @{username}...")
+        lines = []
+        for r in rows:
+            cid, name = r["chat_id"], r["title"]
+            try:
+                peer = await bot.get_input_entity(cid)
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"✗ {name} ({cid}): cannot open ({type(exc).__name__})")
+                continue
+            try:
+                perm = await bot.get_permissions(peer, "me")
+                status = "admin" if perm.is_admin else "member, not admin"
+            except Exception as exc:  # noqa: BLE001
+                kind = type(exc).__name__
+                status = "NOT a member" if "NotParticipant" in kind else f"status unknown ({kind})"
+            sample = await db.sample_msg_ids(cid, 5)
+            if not sample:
+                lines.append(f"• {name}: {status}, no videos indexed yet")
+                continue
+            try:
+                msgs = await bot.get_messages(peer, ids=sample)
+                ok = sum(1 for m in msgs if m is not None and getattr(m, "document", None))
+                lines.append(f"{'✓' if ok else '✗'} {name}: {status}, {ok}/{len(sample)} sample videos load")
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"✗ {name}: {status}, loading failed ({type(exc).__name__}: {str(exc)[:80]})")
+        text = "\n".join(lines)
+        for i in range(0, len(text), 3800):
+            await event.respond(text[i:i + 3800])
 
     @bot.on(events.NewMessage(pattern=r"^/dedupe(@\w+)?$", func=lambda e: e.is_private))
     async def dedupe_cmd(event):

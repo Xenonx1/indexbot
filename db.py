@@ -149,6 +149,11 @@ async def list_chats():
         "FROM tvs_chats c ORDER BY c.added_at")
 
 
+async def sample_msg_ids(chat_id, n=5):
+    rows = await _run("fetch", "SELECT msg_id FROM tvs_videos WHERE chat_id=$1 ORDER BY id DESC LIMIT $2", chat_id, n)
+    return [r["msg_id"] for r in rows]
+
+
 async def chat_ids():
     return {r["chat_id"] for r in await _run("fetch", "SELECT chat_id FROM tvs_chats")}
 
