@@ -131,9 +131,15 @@ async def _answer(bot, event, user_id):
         doc = found.get(r["id"])
         if doc is None:
             continue
+            
+        # Determine format. Telegram strict-checks MIME types on 'video' results.
+        # MKVs and AVIs must be sent as 'document' rather than 'video' to prevent API crashes.
+        title_lower = (r["title"] or "").lower()
+        res_type = "document" if ".mkv" in title_lower or ".avi" in title_lower else "video"
+
         results.append(types.InputBotInlineResultDocument(
             id=f"v{r['id']}",
-            type="video",
+            type=res_type,
             document=doc,
             send_message=types.InputBotInlineMessageMediaAuto(message=r["title"][:1000], entities=None),
             title=r["title"],
