@@ -13,9 +13,9 @@ from utils import fmt_dur, fmt_size
 
 log = logging.getLogger("inline")
 
-PAGE = 30            # results per page (Telegram allows up to 50)
+PAGE = 40            # results per page (Telegram allows up to 50)
 DOC_TTL = 600        # seconds a fresh document reference is reused
-FETCH_TIMEOUT = 8    # seconds to wait for Telegram before answering with what we have
+FETCH_TIMEOUT = 10    # seconds to wait for Telegram before answering with what we have
 
 _doc_cache = {}      # (chat_id, msg_id) -> (time, InputDocument)
 _peer_cache = {}     # chat_id -> input peer
