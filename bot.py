@@ -25,7 +25,7 @@ async def main():
         await bot.start(bot_token=config.BOT_TOKEN)
         me = await bot.get_me()
 
-        # Optional: a user account, used only by /index to read old messages.
+        # Optional: a user account, used only to read old messages (/index).
         user = None
         if config.SESSION_STRING:
             try:
@@ -44,7 +44,7 @@ async def main():
 
         state = {"chat_ids": await db.chat_ids(), "jobs": {}}
         inline.register(bot)
-        commands.register(bot, user, state, me.username)
+        resume_jobs = commands.register(bot, user, state, me.username)
 
         log.info("Ready as @%s, searching %s chats, old-video indexing %s",
                  me.username, len(state["chat_ids"]), "on" if user else "off")
@@ -54,6 +54,7 @@ async def main():
             except Exception as exc:  # noqa: BLE001
                 log.warning("Could not post to LOG_CHANNEL_ID: %s", exc)
 
+        await resume_jobs()
         await bot.run_until_disconnected()
     finally:
         await runner.cleanup()

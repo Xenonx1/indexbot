@@ -15,6 +15,7 @@ log = logging.getLogger("inline")
 
 PAGE = 30            # results per page (Telegram allows up to 50)
 DOC_TTL = 600        # seconds a fresh document reference is reused
+FETCH_TIMEOUT = 8    # seconds to wait for Telegram before answering with what we have
 
 _doc_cache = {}      # (chat_id, msg_id) -> (time, InputDocument)
 _peer_cache = {}     # chat_id -> input peer
@@ -36,11 +37,11 @@ async def set_grid(user_id, grid):
     await db.set_grid(user_id, grid)
 
 
-async def _fresh_documents(bot, rows):
+async def _fresh_documents(bot, rows, found, unreadable):
     """The bot fetches each video message itself, so the file reference is valid for the bot.
-    Returns {video_id: InputDocument}."""
+    Fills found {video_id: InputDocument} and unreadable {chat_id} (chats the bot cannot read)."""
     now = time.time()
-    found, need = {}, defaultdict(list)
+    need = defaultdict(list)
     for r in rows:
         hit = _doc_cache.get((r["chat_id"], r["msg_id"]))
         if hit and now - hit[0] < DOC_TTL:
@@ -55,8 +56,9 @@ async def _fresh_documents(bot, rows):
                 peer = _peer_cache[chat_id] = await bot.get_input_entity(chat_id)
             msgs = await bot.get_messages(peer, ids=[i["msg_id"] for i in items])
         except Exception as exc:  # noqa: BLE001
-            log.warning("Could not read chat %s (is the bot a member/admin there?): %s", chat_id, exc)
+            log.warning("Cannot read chat %s (is the bot a member/admin there?): %s", chat_id, exc)
             _peer_cache.pop(chat_id, None)
+            unreadable.add(chat_id)
             return
         gone = []
         any_ok = any(m is not None and getattr(m, "document", None) for m in msgs)
@@ -69,56 +71,89 @@ async def _fresh_documents(bot, rows):
                 gone.append(item["id"])  # the chat is readable, so this message was deleted
         if gone:
             await db.delete_by_ids(gone)
+        if not any_ok:
+            log.warning("Chat %s: none of %s messages could be read", chat_id, len(items))
+            unreadable.add(chat_id)
 
     await asyncio.gather(*(fetch(c, items) for c, items in need.items()))
-    if len(_doc_cache) > 2000:
+    if len(_doc_cache) > 3000:
         _doc_cache.clear()
-    return found
 
 
 def _description(row):
-    parts = [fmt_dur(row["duration"]), fmt_size(row["size"]), row["chat_title"] or ""]
+    tags = " ".join("#" + t for t in list(row["hashtags"])[:3])
+    parts = [fmt_dur(row["duration"]), fmt_size(row["size"]), row["chat_title"] or "", tags]
     return " · ".join(p for p in parts if p)
+
+
+def _notice(title, text):
+    return types.InputBotInlineResult(
+        id="notice", type="article", title=title, description=text,
+        send_message=types.InputBotInlineMessageText(message=f"{title}\n{text}", no_webpage=True))
 
 
 def register(bot):
     @bot.on(events.InlineQuery())
     async def on_inline(event):
         user_id = event.sender_id
-        if not allowed(user_id):
-            await event.answer([], cache_time=300, private=True,
-                               switch_pm="This bot is private", switch_pm_param="private")
-            return
         try:
-            offset = max(int(event.offset or 0), 0)
-        except ValueError:
-            offset = 0
+            await _answer(bot, event, user_id)
+        except Exception:  # noqa: BLE001
+            log.exception("Inline query %r failed", event.text)
+            try:
+                await event.answer([], cache_time=0, private=True,
+                                   switch_pm="Error, tap to see help", switch_pm_param="help")
+            except Exception:  # noqa: BLE001
+                pass
 
-        rows, more = await db.search(event.text, PAGE, offset)
-        docs = await _fresh_documents(bot, rows)
-        grid = await get_grid(user_id)
 
-        results = []
-        for r in rows:
-            doc = docs.get(r["id"])
-            if doc is None:
-                continue
-            results.append(types.InputBotInlineResultDocument(
-                id=f"v{r['id']}",
-                type="video",
-                document=doc,
-                send_message=types.InputBotInlineMessageMediaAuto(message=r["title"][:1000], entities=None),
-                title=r["title"],
-                description=_description(r),
-            ))
+async def _answer(bot, event, user_id):
+    if not allowed(user_id):
+        await event.answer([], cache_time=300, private=True,
+                           switch_pm="This bot is private", switch_pm_param="private")
+        return
+    try:
+        offset = max(int(event.offset or 0), 0)
+    except ValueError:
+        offset = 0
 
-        switch_text = "Switch to list view" if grid else "Switch to grid view"
-        await event.answer(
-            results,
-            cache_time=5,
-            private=True,
-            gallery=grid,
-            next_offset=str(offset + PAGE) if more else None,
-            switch_pm=None if offset else switch_text,
-            switch_pm_param="" if offset else ("list" if grid else "grid"),
-        )
+    rows, more = await db.search(event.text, PAGE, offset)
+    found, unreadable = {}, set()
+    try:
+        await asyncio.wait_for(_fresh_documents(bot, rows, found, unreadable), FETCH_TIMEOUT)
+    except asyncio.TimeoutError:
+        log.warning("Telegram was slow for query %r, answering with %s of %s results", event.text, len(found), len(rows))
+    grid = await get_grid(user_id)
+
+    results = []
+    for r in rows:
+        doc = found.get(r["id"])
+        if doc is None:
+            continue
+        results.append(types.InputBotInlineResultDocument(
+            id=f"v{r['id']}",
+            type="video",
+            document=doc,
+            send_message=types.InputBotInlineMessageMediaAuto(message=r["title"][:1000], entities=None),
+            title=r["title"],
+            description=_description(r),
+        ))
+
+    if rows and not results and user_id in config.ADMIN_IDS:
+        names = sorted({r["chat_title"] or str(r["chat_id"]) for r in rows if r["chat_id"] in unreadable})
+        if names:
+            results = [_notice(
+                f"{len(rows)} matches, but the bot cannot read them",
+                "Add the bot as admin in: " + ", ".join(names))]
+            log.warning("Query %r: %s matches but chats unreadable: %s", event.text, len(rows), names)
+
+    switch_text = "Switch to list view" if grid else "Switch to grid view"
+    await event.answer(
+        results,
+        cache_time=5,
+        private=True,
+        gallery=grid and bool(found),
+        next_offset=str(offset + PAGE) if more else None,
+        switch_pm=None if offset else switch_text,
+        switch_pm_param="" if offset else ("list" if grid else "grid"),
+    )

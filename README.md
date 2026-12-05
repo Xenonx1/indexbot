@@ -1,41 +1,39 @@
-# Telegram Video Search (inline bot)
+# Telegram Video Search (inline bot) - v2
 
-Type `@yourbot some words` in any Telegram chat and pick a video. Only videos whose title, file name or hashtags contain **all** the words (as whole words) are shown. Results come from the channels/groups you add. They show with a thumbnail, as a list or as a grid.
+Type `@yourbot some words` in any Telegram chat and pick a video. Results come from the channels/groups you add, as a list or a thumbnail grid.
 
-## 1. Telegram setup (once)
+## Searching
 
-1. @BotFather > `/mybots` > your bot > Bot Settings > **Inline Mode** > Turn on (set any placeholder, e.g. "search videos").
-2. Add the bot to every **channel (as admin)** and **group/supergroup** you want to search. For groups: make it admin, or in BotFather set Group Privacy to *Disabled*.
-3. Basic groups are not supported; convert them to supergroups.
+- `big buck` : videos whose title, file name or hashtags contain **all** these words (whole words)
+- `big bu*` : a trailing `*` also matches words that start with it
+- `#hindi` : videos that have exactly this hashtag in their caption. Combine: `#hindi big boss`
+- `#notitle` : videos with no caption and no file name (they are shown as "Untitled")
 
-## 2. Environment variables (Render)
+Duplicates (same title + same size) are stored only once, even if the video is in two different groups.
+
+## Updating from the previous version
+
+1. GitHub: replace all files with the ones from this zip (same names, root folder), commit. Render redeploys by itself.
+2. The first start upgrades the database once (adds the new columns and the search index, removes duplicates). This can take a minute. Watch the Render logs for `Database ready`.
+3. Send `/reindex` once. It rescans your chats and rebuilds titles and hashtags properly (old hashtags were guessed from title words). Progress is saved, so it can be stopped and continued.
+
+## Environment variables (Render)
 
 | Name | Required | What |
 |---|---|---|
-| API_ID | yes | https://my.telegram.org/apps |
-| API_HASH | yes | same page |
+| API_ID, API_HASH | yes | https://my.telegram.org/apps |
 | BOT_TOKEN | yes | from @BotFather |
-| DATABASE_URL | yes | Neon connection string, copy it as is |
-| ADMIN_ID | yes | your numeric Telegram user ID (get it from @userinfobot). Several: `111,222` |
-| SESSION_STRING | no | only for `/index` (loading OLD videos). A user account that is a member of the chats. The bot never asks for it otherwise |
-| PUBLIC_INLINE | no | `true` lets anyone use the inline search. Default: only admins |
+| DATABASE_URL | yes | Neon connection string |
+| ADMIN_ID | yes | numeric Telegram user ID(s), comma separated |
+| SESSION_STRING | no | needed only for `/index`, `/reindex`, `/dialogs` |
+| PUBLIC_INLINE | no | `true` lets anyone use the inline search |
 | LOG_CHANNEL_ID | no | channel where the bot posts "started" |
 
-## 3. Deploy
+## Commands
 
-1. GitHub: delete all old files in the repo (including any old `.github/workflows` file that runs the bot), upload the files from this zip, commit.
-2. Render > **New > Blueprint** > pick the repo. Render reads `render.yaml` and asks for the 5 required variables. Free plan.
-   Add the optional ones later in the service's Environment tab.
-3. Keep the free plan awake: create a monitor on uptimerobot.com for `https://YOUR-SERVICE.onrender.com/health`, every 5 minutes.
+- `/add <id or @username>`, `/chats`, `/remove <id>`
+- `/index [id]` loads old videos. It remembers its position: after a restart it continues by itself and tells you; running it later only reads new messages
+- `/reindex [id]` rescans from the start and refreshes titles/hashtags
+- `/stop`, `/dedupe`, `/stats`, `/dialogs`, `/mode grid|list`
 
-## 4. Use
-
-Send to the bot in private chat:
-
-- `/add -1001234567890` (or `/add @channelusername`): search inside this chat. New videos are indexed automatically
-- `/index`: load old videos (needs SESSION_STRING). Run again any time, duplicates are skipped
-- `/dialogs`: list chat IDs of the SESSION_STRING account
-- `/chats`, `/remove <id>`, `/stats`, `/stop`
-- `/mode grid` or `/mode list`: result layout. The "Switch to grid/list view" button at the top of the inline results does the same
-
-Then in any chat: `@yourbot words`.
+If a search finds videos in a chat the bot cannot read, admins get a result saying which chat to add the bot to as admin.
