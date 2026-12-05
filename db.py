@@ -13,6 +13,8 @@ log = logging.getLogger("db")
 pool = None
 
 SCHEMA = """
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
 CREATE TABLE IF NOT EXISTS tvs_chats (
     chat_id  BIGINT PRIMARY KEY,
     title    TEXT NOT NULL DEFAULT '',
@@ -41,6 +43,7 @@ ALTER TABLE tvs_videos ADD COLUMN IF NOT EXISTS tsv tsvector
 CREATE INDEX IF NOT EXISTS tvs_videos_posted_idx ON tvs_videos (posted_at DESC);
 CREATE INDEX IF NOT EXISTS tvs_videos_tsv_idx    ON tvs_videos USING GIN (tsv);
 CREATE INDEX IF NOT EXISTS tvs_videos_tags_idx   ON tvs_videos USING GIN (hashtags);
+CREATE INDEX IF NOT EXISTS idx_tvs_videos_title_trgm ON tvs_videos USING GIN (title gin_trgm_ops);
 
 CREATE TABLE IF NOT EXISTS tvs_users (
     user_id BIGINT PRIMARY KEY,
@@ -246,39 +249,44 @@ _COLUMNS = ("SELECT v.id, v.chat_id, v.msg_id, v.title, v.hashtags, v.size, v.du
             "c.title AS chat_title FROM tvs_videos v LEFT JOIN tvs_chats c ON c.chat_id = v.chat_id")
 
 
-async def _query(tags, terms, limit, offset, regex):
-    args, where, order = [], [], "v.posted_at DESC, v.id DESC"
-    if terms:
-        if regex:   # slow fallback: whole-word regex, used only when the fast search finds nothing
-            for tok, prefix in terms:
-                args.append(r"\m" + tok + ("" if prefix else r"\M"))
-                where.append(f"v.search_text ~ ${len(args)}")
-        else:       # fast path: full-text index
-            args.append(" & ".join(f"{t}:*" if p else t for t, p in terms))
-            where.append(f"v.tsv @@ to_tsquery('simple', ${len(args)})")
-            if len(terms) > 1:      # videos containing the words as an exact phrase come first
-                args.append(" ".join(t for t, _ in terms))
-                order = f"(v.tsv @@ phraseto_tsquery('simple', ${len(args)})) DESC, " + order
+async def search(q, limit, offset):
+    """
+    Search using Neon pg_trgm for ultra-fast fuzzy matching.
+    '#tag' filters by array, text sorts by closest trigram match.
+    """
+    tags, terms = parse_query(q)
+    
+    args = []
+    where = []
+    order = "v.posted_at DESC, v.id DESC"
+    
+    # Rebuild the user's text query (excluding the #hashtags)
+    search_str = " ".join([t[0] for t in terms]) if terms else ""
+    
+    if search_str:
+        args.append(search_str)
+        # Match anywhere in the title
+        where.append(f"v.title ILIKE '%' || ${len(args)} || '%'")
+        # Use trigram distance operator <-> to sort the most relevant fuzz matches to the top
+        order = f"v.title <-> ${len(args)}, " + order
+        
     if tags:
         args.append(tags)
         where.append(f"v.hashtags @> ${len(args)}::text[]")
+        
     sql = _COLUMNS + (" WHERE " + " AND ".join(where) if where else "")
     args += [limit + 1, offset]
     sql += f" ORDER BY {order} LIMIT ${len(args) - 1} OFFSET ${len(args)}"
-    return await _run("fetch", sql, *args)
-
-
-async def search(q, limit, offset):
-    """Whole-word search. '#tag' = exact hashtag, 'word*' = prefix. Empty query = newest videos.
-    Returns (rows, has_more)."""
-    tags, terms = parse_query(q)
+    
     try:
-        rows = await _query(tags, terms, limit, offset, regex=False)
-    except asyncpg.PostgresError as exc:
-        log.warning("Full-text search failed (%s), using fallback", exc)
+        rows = await _run("fetch", sql, *args)
+    except Exception as exc:
+        log.warning("Search query failed: %s", exc)
         rows = []
-    if not rows and terms and offset == 0:
-        rows = await _query(tags, terms, limit, offset, regex=True)
+        
+    if not rows:
+        rows = []
+        
     return rows[:limit], len(rows) > limit
 
 
@@ -298,3 +306,59 @@ async def set_grid(user_id, grid):
     await _run("execute",
                "INSERT INTO tvs_users (user_id, grid) VALUES ($1,$2) "
                "ON CONFLICT (user_id) DO UPDATE SET grid = EXCLUDED.grid", user_id, grid)
+
+
+# ---------------- AI Hashtag Generation ----------------
+import google.generativeai as genai
+
+async def ai_generate_hashtags(filename):
+    """Uses Google Gemini API to retroactively generate tags for a file without crashing Render."""
+    try:
+        # Define API key here, or fetch from config.py if you set it there:
+        api_key = getattr(config, 'GEMINI_API_KEY', "YOUR_GEMINI_API_KEY") 
+        if api_key == "YOUR_GEMINI_API_KEY":
+            log.error("Please add a real Gemini API Key to use the AI tagging feature.")
+            return []
+            
+        genai.configure(api_key=api_key)
+        model = genai.GenerativeModel('gemini-1.5-flash')
+        
+        prompt = f"Analyze this media filename: '{filename}'. Generate 3 to 5 highly relevant categorizing hashtags (e.g. genre, resolution, franchise). Return ONLY the hashtags separated by spaces, nothing else."
+        
+        # to_thread prevents the bot from freezing while waiting for Google's servers
+        response = await asyncio.to_thread(model.generate_content, prompt)
+        tags = response.text.strip().split()
+        
+        # Clean up output
+        return [tag.lower() for tag in tags if tag.startswith("#")]
+        
+    except Exception as e:
+        log.warning("AI Tagging Error: %s", e)
+        return []
+
+async def retag_database():
+    """
+    Finds all videos in the database that have no tags, and asks Gemini to tag them.
+    You can trigger this function via a special bot command (e.g., /retag).
+    """
+    log.info("Starting AI Retagging task...")
+    
+    # Fetch videos that have an empty hashtag array
+    videos = await _run("fetch", "SELECT id, title FROM tvs_videos WHERE hashtags = '{}' ORDER BY id")
+    
+    if not videos:
+        log.info("No untagged videos found. Database is fully tagged!")
+        return
+        
+    for video in videos:
+        log.info("Generating tags for: %s", video['title'])
+        new_tags = await ai_generate_hashtags(video['title'])
+        
+        if new_tags:
+            # Save the new AI tags back to the database
+            await _run("execute", "UPDATE tvs_videos SET hashtags = $1 WHERE id = $2", new_tags, video['id'])
+            
+        # VERY IMPORTANT: Wait 4 seconds between requests to avoid hitting the free Gemini API limits
+        await asyncio.sleep(4)
+        
+    log.info("AI Retagging complete!")
