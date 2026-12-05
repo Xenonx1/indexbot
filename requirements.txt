@@ -1,2 +1,3 @@
-telethon
-yake
+telethon>=1.36,<2
+asyncpg>=0.29
+aiohttp>=3.9
