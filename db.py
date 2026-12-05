@@ -85,7 +85,6 @@ async def init():
     else:
         raise RuntimeError(f"Could not connect to the database: {last}")
 
-    # One-time upgrade of older data: fingerprint every video, remove duplicates, then enforce uniqueness.
     filled = await _fill_fingerprints()
     removed = await dedupe()
     await _run("execute", "CREATE UNIQUE INDEX IF NOT EXISTS tvs_videos_fp_uq ON tvs_videos (fp)")
@@ -227,7 +226,6 @@ async def add_videos(rows, update=False):
             r = await _run("fetchrow", _UPSERT_ONE, v["chat_id"], v["msg_id"], v["title"], clean_tags,
                            v["search_text"], v["mime"], v["size"], v["duration"], v["posted_at"], v["fp"])
         except asyncpg.exceptions.UniqueViolationError:
-            # Another row already owns this fingerprint. Keep the existing indexed row.
             log.warning("Skipped fingerprint collision while updating %s/%s", v["chat_id"], v["msg_id"])
             continue
         if r and r["inserted"]:
@@ -282,27 +280,25 @@ _COLUMNS = ("SELECT v.id, v.chat_id, v.msg_id, v.title, v.hashtags, v.size, v.du
             "c.title AS chat_title FROM tvs_videos v LEFT JOIN tvs_chats c ON c.chat_id = v.chat_id")
 
 
-async def _query(tags, terms, limit, offset, use_trigram=False):
+async def _query(tags, terms, limit, offset, use_partial=False):
     args, where, order = [], [], "v.posted_at DESC, v.id DESC"
     if terms:
-        if use_trigram:
-            # Fallback path: partial matches across title, filename, caption and tags.
-            # The search_text trigram index keeps this path practical on larger indexes.
+        if use_partial:
             for tok, _ in terms:
                 args.append(tok)
-                where.append(f"v.search_text ILIKE '%' || ${len(args)} || '%'")
+                idx = len(args)
+                where.append(f"(v.search_text ILIKE '%' || ${idx} || '%' OR v.title ILIKE '%' || ${idx} || '%')")
         else:
-            # Fast path: Full-text TSV search for exact whole words
             args.append(" & ".join(f"{t}:*" if p else t for t, p in terms))
             where.append(f"v.tsv @@ to_tsquery('simple', ${len(args)})")
             if len(terms) > 1:
                 args.append(" ".join(t for t, _ in terms))
                 order = f"(v.tsv @@ phraseto_tsquery('simple', ${len(args)})) DESC, " + order
-                
+
     if tags:
         args.append(tags)
         where.append(f"v.hashtags @> ${len(args)}::text[]")
-        
+
     sql = _COLUMNS + (" WHERE " + " AND ".join(where) if where else "")
     args += [limit + 1, offset]
     sql += f" ORDER BY {order} LIMIT ${len(args) - 1} OFFSET ${len(args)}"
@@ -310,22 +306,17 @@ async def _query(tags, terms, limit, offset, use_trigram=False):
 
 
 async def search(q, limit, offset):
-    """
-    Two-stage search: exact full-text matching first, then partial matching over
-    the full searchable text (caption, filename, title and hashtags).
-    """
+    """Exact full-text search first, falling back to partial matching on search_text and title."""
     tags, terms = parse_query(q)
     try:
-        # Try exact whole-word and explicit-prefix matches first
-        rows = await _query(tags, terms, limit, offset, use_trigram=False)
+        rows = await _query(tags, terms, limit, offset, use_partial=False)
     except asyncpg.PostgresError as exc:
         log.warning("Full-text search failed (%s), using fallback", exc)
         rows = []
-        
-    # If exact matching fails, use the trigram-indexed partial fallback.
+
     if not rows and terms:
-        rows = await _query(tags, terms, limit, offset, use_trigram=True)
-        
+        rows = await _query(tags, terms, limit, offset, use_partial=True)
+
     return rows[:limit], len(rows) > limit
 
 
