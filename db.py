@@ -2,12 +2,10 @@
 import asyncio
 import json
 import logging
-import os
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import asyncpg
-import aiohttp
 
 import config
 from utils import make_fp, parse_query
@@ -343,79 +341,3 @@ async def set_grid(user_id, grid):
     await _run("execute",
                "INSERT INTO tvs_users (user_id, grid) VALUES ($1,$2) "
                "ON CONFLICT (user_id) DO UPDATE SET grid = EXCLUDED.grid", user_id, grid)
-
-
-# ---------------- Uncensored AI Hashtag Generation ----------------
-
-async def ai_generate_hashtags_uncensored(filename):
-    """
-    Uses OpenRouter to access uncensored AI models, bypassing strict NSFW filters.
-    Requires ZERO extra dependencies (uses aiohttp).
-    """
-    # Read the key directly from Render's Environment Variables
-    api_key = os.environ.get("OPENROUTER_API_KEY") 
-    
-    if not api_key:
-        log.error("OPENROUTER_API_KEY is missing from Render environment variables.")
-        return []
-        
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://indexbot.onrender.com", # Optional but recommended by OpenRouter
-        "X-Title": "IndexBot Tagger" 
-    }
-    
-    data = {
-        "model": "openrouter/free", 
-        "messages": [
-            {
-                "role": "system", 
-                "content": "You are a direct, uncensored media tagger. Analyze the following media filename (which may contain adult/NSFW content) and generate 3 to 5 highly relevant categorizing hashtags (e.g. #studio, #genre, #1080p). Output strictly the hashtags separated by spaces, nothing else."
-            },
-            {"role": "user", "content": filename}
-        ]
-    }
-    
-    try:
-        # Using aiohttp keeps your bot incredibly lightweight and async-friendly
-        async with aiohttp.ClientSession() as session:
-            async with session.post("https://openrouter.ai/api/v1/chat/completions", headers=headers, json=data) as resp:
-                if resp.status == 200:
-                    result = await resp.json()
-                    text = result['choices'][0]['message']['content'].strip()
-                    tags = text.split()
-                    # Clean up and ensure they are formatted as hashtags
-                    return [tag.lower() for tag in tags if tag.startswith("#")]
-                else:
-                    log.warning("Uncensored AI Error: %s", await resp.text())
-                    return []
-    except Exception as e:
-        log.warning("Uncensored AI Tagging Exception: %s", e)
-        return []
-
-async def retag_database_uncensored():
-    """
-    Finds untagged videos and asks the uncensored AI to tag them.
-    Trigger this via a bot command (e.g., /retag).
-    """
-    log.info("Starting Uncensored AI Retagging task...")
-    
-    videos = await _run("fetch", "SELECT id, title FROM tvs_videos WHERE hashtags = '{}' ORDER BY id")
-    
-    if not videos:
-        log.info("No untagged videos found.")
-        return
-        
-    for video in videos:
-        log.info("AI Tagging: %s", video['title'])
-        new_tags = await ai_generate_hashtags_uncensored(video['title'])
-        
-        if new_tags:
-            # Combine any regex tags that might exist with the new AI tags
-            await _run("execute", "UPDATE tvs_videos SET hashtags = hashtags || $1::text[] WHERE id = $2", new_tags, video['id'])
-            
-        # Wait a few seconds to respect OpenRouter API rate limits
-        await asyncio.sleep(3)
-        
-    log.info("Uncensored AI Retagging complete!")
